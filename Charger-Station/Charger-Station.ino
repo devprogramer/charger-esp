@@ -18,9 +18,17 @@
 
 const unsigned long SENSOR_INTERVAL = 500;                // мс
 
-const float MIN_VOLTAGE = 26.2;                           // нижче цього зарядка вмикається сама
-const float FULL_VOLTAGE = 29.2;                          // повний заряд, старт балансування
-const unsigned long BALANCE_TIME = 10UL * 60UL * 1000UL;  // 10 хвилин
+// значення за замовчуванням (поки нічого не збережено в EEPROM)
+const float DEFAULT_MIN_VOLTAGE  = 26.2;   // нижче цього зарядка вмикається сама
+const float DEFAULT_FULL_VOLTAGE = 29.2;   // повний заряд, старт балансування
+const uint32_t DEFAULT_BALANCE_MIN = 10;   // хвилин
+
+// допустимі межі для налаштувань з вебморди
+const float LIMIT_V_LOW  = 10.0;
+const float LIMIT_V_HIGH = 40.0;
+const float MIN_V_GAP    = 0.5;            // мінімальна різниця між верхньою і нижньою межею
+const uint32_t LIMIT_BAL_MIN_MINUTES = 1;
+const uint32_t LIMIT_BAL_MAX_MINUTES = 240;
 
 const char* PASSWORD = "";
 const char* PROGRAMIN_PASSWORD = "";
@@ -36,6 +44,11 @@ String ip = "";
 float voltage_1 = 0.0;
 float voltage_2 = 0.0;
 float voltage_total = 0.0;
+
+// поточні (змінні) параметри
+float minVoltage  = DEFAULT_MIN_VOLTAGE;
+float fullVoltage = DEFAULT_FULL_VOLTAGE;
+unsigned long balanceTimeMs = DEFAULT_BALANCE_MIN * 60UL * 1000UL;
 
 bool charging = true;
 bool balancing = false;
@@ -53,16 +66,27 @@ struct Config {
 
 Config config;
 
+// параметри зарядки лежать в EEPROM одразу після Config
+struct Settings {
+  uint32_t magic;
+  float minV;
+  float fullV;
+  uint32_t balMin;
+};
+
+const uint32_t SETTINGS_MAGIC = 0xC4A29E01;
+const int SETTINGS_ADDR = sizeof(Config);   // 64
+
 unsigned long balanceLeftSec() {
   if (!balancing) return 0;
   unsigned long passed = millis() - balanceStart;
-  if (passed >= BALANCE_TIME) return 0;
-  return (BALANCE_TIME - passed) / 1000;
+  if (passed >= balanceTimeMs) return 0;
+  return (balanceTimeMs - passed) / 1000;
 }
 
 bool manualAllowed() {
   if (!sensorOk) return true;   // датчика немає: не блокуємо ручне керування
-  return voltage_total > MIN_VOLTAGE && voltage_total < FULL_VOLTAGE;
+  return voltage_total > minVoltage && voltage_total < fullVoltage;
 }
 
 /* ================================================================
@@ -87,6 +111,38 @@ void loadConfig() {
     config.ssid[0] = 0;
     config.password[0] = 0;
   }
+}
+
+bool settingsValid(float minV, float fullV, uint32_t balMin) {
+  if (isnan(minV) || isnan(fullV)) return false;
+  if (minV < LIMIT_V_LOW || minV > LIMIT_V_HIGH) return false;
+  if (fullV < LIMIT_V_LOW || fullV > LIMIT_V_HIGH) return false;
+  if (fullV - minV < MIN_V_GAP) return false;
+  if (balMin < LIMIT_BAL_MIN_MINUTES || balMin > LIMIT_BAL_MAX_MINUTES) return false;
+  return true;
+}
+
+void saveSettings() {
+  Settings s;
+  s.magic  = SETTINGS_MAGIC;
+  s.minV   = minVoltage;
+  s.fullV  = fullVoltage;
+  s.balMin = balanceTimeMs / 60000UL;
+  EEPROM.put(SETTINGS_ADDR, s);
+  EEPROM.commit();
+}
+
+// викликати після loadConfig() (там стартує EEPROM)
+void loadSettings() {
+  Settings s;
+  EEPROM.get(SETTINGS_ADDR, s);
+
+  if (s.magic == SETTINGS_MAGIC && settingsValid(s.minV, s.fullV, s.balMin)) {
+    minVoltage = s.minV;
+    fullVoltage = s.fullV;
+    balanceTimeMs = (unsigned long)s.balMin * 60UL * 1000UL;
+  }
+  // інакше лишаються значення за замовчуванням
 }
 
 /* ================================================================
@@ -127,11 +183,13 @@ body{background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"
 .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:28px}
 h1{font-size:18px;font-weight:600;margin:0}
 label{display:block;font-size:14px;color:var(--dim);margin-bottom:6px}
-input[type=text],input[type=password]{width:100%;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+input[type=text],input[type=password],input[type=number]{width:100%;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
 .btn{width:100%;font:inherit;font-size:16px;font-weight:600;padding:13px;border-radius:12px;border:2px solid var(--amber);background:var(--amber);color:#2a1d00;cursor:pointer}
 .btn:active{opacity:.9}
+.btn:disabled{opacity:.6;cursor:wait}
 .btn.ghost{background:transparent;border-color:var(--line);color:var(--ink)}
 .msg{min-height:20px;margin:10px 0 0;font-size:14px;color:var(--red);text-align:center}
+.msg.ok{color:var(--green)}
 .link{display:block;margin-top:24px;text-align:center;color:var(--dim);font-size:15px}
 .link:hover{color:var(--ink)}
 :focus-visible{outline:3px solid #7db4ff;outline-offset:2px}
@@ -237,6 +295,9 @@ const char INDEX_CSS[] PROGMEM = R"rawliteral(
 .toggle:hover{border-color:var(--dim)}
 .toggle:disabled{opacity:.6;cursor:wait}
 .on .toggle{background:var(--amber);border-color:var(--amber);color:#2a1d00}
+.set{margin-top:28px;border:1px solid var(--line);border-radius:14px;padding:18px;background:var(--panel)}
+.set h2{margin:0 0 16px;font-size:16px;font-weight:600}
+.fld{margin-bottom:14px}
 .modal{position:fixed;inset:0;background:rgba(10,12,16,.75);display:flex;align-items:center;justify-content:center;padding:16px}
 .modal[hidden]{display:none}
 .box{width:100%;max-width:340px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}
@@ -278,6 +339,25 @@ const char INDEX_BODY[] PROGMEM = R"rawliteral(
 </div>
 <button class="toggle" id="btn" type="button">Зарядка: OFF</button>
 <p class="msg" id="msg"></p>
+
+<div class="set">
+  <h2>Параметри зарядки</h2>
+  <div class="fld">
+    <label for="smin">Нижня межа, В (нижче — зарядка вмикається сама)</label>
+    <input id="smin" type="number" inputmode="decimal" step="0.1" min="10" max="40" placeholder="--">
+  </div>
+  <div class="fld">
+    <label for="sfull">Верхня межа, В (повний заряд, старт балансування)</label>
+    <input id="sfull" type="number" inputmode="decimal" step="0.1" min="10" max="40" placeholder="--">
+  </div>
+  <div class="fld">
+    <label for="sbal">Час балансування, хв</label>
+    <input id="sbal" type="number" inputmode="numeric" step="1" min="1" max="240" placeholder="--">
+  </div>
+  <button class="btn" id="sbtn" type="button">Зберегти параметри</button>
+  <p class="msg" id="smsg"></p>
+</div>
+
 <a class="link" href="/config">Налаштування WiFi</a>
 
 <div class="modal" id="modal" hidden>
@@ -296,7 +376,7 @@ const char INDEX_BODY[] PROGMEM = R"rawliteral(
 const char INDEX_JS[] PROGMEM = R"rawliteral(
 (function(){
   var $=function(id){return document.getElementById(id);};
-  var charging=false,busy=false;
+  var charging=false,busy=false,setBusy=false,filled=false;
 
   /* ---- відсоток заряду LiFePO4 ---- */
   var CELLS=8;
@@ -357,6 +437,13 @@ const char INDEX_JS[] PROGMEM = R"rawliteral(
     $('st').textContent=ok?"на зв'язку":"немає зв'язку";
   }
 
+  /* ---- поля параметрів ---- */
+  function fillSettings(vmin,vmax,balSec){
+    $('smin').value=parseFloat(vmin);
+    $('sfull').value=parseFloat(vmax);
+    $('sbal').value=Math.round(parseFloat(balSec)/60);
+  }
+
   function load(){
     fetch('/data').then(function(r){return r.json();}).then(function(d){
       $('v1').textContent=d.voltage_1;
@@ -365,10 +452,15 @@ const char INDEX_JS[] PROGMEM = R"rawliteral(
       setSoc(parseFloat(d.voltage_total));
       if(!busy)setCharging(d.charging);
       setBal(d.balancing===true,d.balance_left,d.balance_total);
+      if(!filled){
+        // поля заповнюємо лише один раз, щоб не затирати те, що користувач редагує
+        fillSettings(d.v_min,d.v_max,d.balance_total);
+        filled=true;
+      }
       if(!busy){
         var ok=(d.manual_allowed===true);
         $('btn').disabled=!ok;
-        $('msg').textContent=ok?'':'Ручне керування доступне при '+d.v_min+'–'+d.v_max+' В';
+        $('msg').textContent=ok?'':'Ручне керування доступне при '+parseFloat(d.v_min)+'–'+parseFloat(d.v_max)+' В';
       }
       setOnline(true);
     }).catch(function(){
@@ -398,43 +490,87 @@ const char INDEX_JS[] PROGMEM = R"rawliteral(
     $('pcancel').onclick=function(){modal.hidden=true;cb(null);};
   }
 
-  /* ---- відправка команди ---- */
-  function send(pass){
+  /* ---- спільна відправка команди з паролем ----
+     cb(status, data): 200 = успіх, null = скасовано користувачем,
+     0 = помилка мережі, інше = HTTP-код помилки */
+  function authPost(url,params,cb){
+    function go(pass){
+      fetch(url,{
+        method:'POST',
+        headers:{'Content-Type':'application/x-www-form-urlencoded'},
+        body:params+'&pass='+encodeURIComponent(pass)
+      }).then(function(r){
+        if(r.status===401){
+          clearPass();
+          askPass(true,function(np){if(np!==null)go(np);else cb(null);});
+          return;
+        }
+        return r.json().then(function(d){return d;},function(){return null;}).then(function(d){
+          if(r.ok)savePass(pass);
+          cb(r.ok?200:r.status,d);
+        });
+      }).catch(function(){
+        cb(0,null);
+      });
+    }
+    var p=getPass();
+    if(p)go(p);
+    else askPass(false,function(np){if(np!==null)go(np);else cb(null);});
+  }
+
+  /* ---- вмикання/вимикання зарядки ---- */
+  $('btn').onclick=function(){
     busy=true;
     $('btn').disabled=true;
     $('msg').textContent='';
-    fetch('/chargingOnOff',{
-      method:'POST',
-      headers:{'Content-Type':'application/x-www-form-urlencoded'},
-      body:'charging='+(!charging)+'&pass='+encodeURIComponent(pass)
-    }).then(function(r){
-      if(r.status===401){
-        clearPass();
-        askPass(true,function(np){if(np!==null)send(np);});
-        return;
-      }
-      if(r.status===409){
-        $('msg').textContent='Напруга поза межами: керування недоступне';
-        return;
-      }
-      if(!r.ok)throw new Error('http '+r.status);
-      return r.json().then(function(d){
-        savePass(pass);
+    authPost('/chargingOnOff','charging='+(!charging),function(st,d){
+      if(st===200){
         setCharging(d.charging);
         setBal(false,0);
-      });
-    }).catch(function(){
-      $('msg').textContent='Не вдалося надіслати команду';
-    }).then(function(){
+      }else if(st===409){
+        $('msg').textContent='Напруга поза межами: керування недоступне';
+      }else if(st!==null){
+        $('msg').textContent='Не вдалося надіслати команду';
+      }
       busy=false;
       $('btn').disabled=false;
     });
+  };
+
+  /* ---- збереження параметрів ---- */
+  function smsg(text,ok){
+    var m=$('smsg');
+    m.textContent=text;
+    m.className=ok?'msg ok':'msg';
   }
 
-  $('btn').onclick=function(){
-    var p=getPass();
-    if(p){send(p);}
-    else{askPass(false,function(np){if(np!==null)send(np);});}
+  $('sbtn').onclick=function(){
+    if(setBusy)return;
+    var vmin=$('smin').value.replace(',','.'),
+        vfull=$('sfull').value.replace(',','.'),
+        bal=$('sbal').value;
+    if(vmin===''||vfull===''||bal===''){
+      smsg('Заповніть усі поля',false);
+      return;
+    }
+    setBusy=true;
+    $('sbtn').disabled=true;
+    smsg('',false);
+    authPost('/settings',
+      'min='+encodeURIComponent(vmin)+'&full='+encodeURIComponent(vfull)+'&bal='+encodeURIComponent(bal),
+      function(st,d){
+        if(st===200){
+          fillSettings(d.v_min,d.v_max,d.balance_total);
+          setBal(d.balancing===true,d.balance_left,d.balance_total);
+          smsg('Збережено',true);
+        }else if(st===400){
+          smsg((d&&d.error)?d.error:'Невірні значення',false);
+        }else if(st!==null){
+          smsg('Не вдалося зберегти',false);
+        }
+        setBusy=false;
+        $('sbtn').disabled=false;
+      });
   };
 
   load();
@@ -512,6 +648,63 @@ void handleChargingOnOff() {
   server.send(200, "application/json", data);
 }
 
+String settingsJson() {
+  String data = "{";
+  data += "\"v_min\":\"" + String(minVoltage, 2) + "\",";
+  data += "\"v_max\":\"" + String(fullVoltage, 2) + "\",";
+  data += "\"balance_total\":" + String(balanceTimeMs / 1000) + ",";
+  data += "\"balancing\":" + String(balancing ? "true" : "false") + ",";
+  data += "\"balance_left\":" + String(balanceLeftSec());
+  data += "}";
+  return data;
+}
+
+void handleSettings() {
+  if (server.arg("pass") != PASSWORD) {
+    server.send(401, "application/json", "{\"error\":\"wrong password\"}");
+    return;
+  }
+
+  String sMin  = server.arg("min");
+  String sFull = server.arg("full");
+  String sBal  = server.arg("bal");
+  sMin.replace(',', '.');
+  sFull.replace(',', '.');
+  sMin.trim();
+  sFull.trim();
+  sBal.trim();
+
+  if (sMin.length() == 0 || sFull.length() == 0 || sBal.length() == 0) {
+    server.send(400, "application/json; charset=utf-8", "{\"error\":\"Заповніть усі поля\"}");
+    return;
+  }
+
+  float newMin  = sMin.toFloat();
+  float newFull = sFull.toFloat();
+  long  newBal  = sBal.toInt();
+
+  if (newMin < LIMIT_V_LOW || newMin > LIMIT_V_HIGH ||
+      newFull < LIMIT_V_LOW || newFull > LIMIT_V_HIGH) {
+    server.send(400, "application/json; charset=utf-8", "{\"error\":\"Напруга має бути від 10 до 40 В\"}");
+    return;
+  }
+  if (newFull - newMin < MIN_V_GAP) {
+    server.send(400, "application/json; charset=utf-8", "{\"error\":\"Верхня межа має бути більшою за нижню мінімум на 0.5 В\"}");
+    return;
+  }
+  if (newBal < (long)LIMIT_BAL_MIN_MINUTES || newBal > (long)LIMIT_BAL_MAX_MINUTES) {
+    server.send(400, "application/json; charset=utf-8", "{\"error\":\"Час балансування: від 1 до 240 хвилин\"}");
+    return;
+  }
+
+  minVoltage = newMin;
+  fullVoltage = newFull;
+  balanceTimeMs = (unsigned long)newBal * 60UL * 1000UL;
+  saveSettings();
+
+  server.send(200, "application/json", settingsJson());
+}
+
 void handleData() {
   String data = "{";
   data += "\"voltage_1\":\""  + String(voltage_1)  + "\",";
@@ -521,9 +714,9 @@ void handleData() {
   data += "\"balancing\":" + String(balancing ? "true" : "false") + ",";
   data += "\"balance_left\":" + String(balanceLeftSec()) + ",";
   data += "\"manual_allowed\":" + String(manualAllowed() ? "true" : "false") + ",";
-  data += "\"v_min\":\"" + String(MIN_VOLTAGE, 1) + "\",";
-  data += "\"v_max\":\"" + String(FULL_VOLTAGE, 1) + "\",";
-  data += "\"balance_total\":" + String(BALANCE_TIME / 1000);
+  data += "\"v_min\":\"" + String(minVoltage, 2) + "\",";
+  data += "\"v_max\":\"" + String(fullVoltage, 2) + "\",";
+  data += "\"balance_total\":" + String(balanceTimeMs / 1000);
   data += "}";
 
   server.send(200, "application/json", data);
@@ -538,6 +731,7 @@ void startServer() {
   server.on("/config", handleConfigPage);
   server.on("/data", handleData);
   server.on("/chargingOnOff", handleChargingOnOff);
+  server.on("/settings", handleSettings);
 
   server.on("/save", []() {
     String s = server.arg("s");
@@ -595,7 +789,8 @@ void setup() {
 
   Wire.begin(SDA_PIN, SCL_PIN);
 
-  loadConfig();
+  loadConfig();      // тут стартує EEPROM
+  loadSettings();    // межі напруги і час балансування
   connectWiFi();
 
   ArduinoOTA.setHostname("Charger-Device");
@@ -618,19 +813,19 @@ void loop() {
 
     if (charging) {
       // досягли повного заряду: запускаємо таймер (лише раз)
-      if (!balancing && sensorOk && voltage_total >= FULL_VOLTAGE) {
+      if (!balancing && sensorOk && voltage_total >= fullVoltage) {
         balancing = true;
         balanceStart = millis();
       }
 
       // таймер вийшов: вимикаємо реле незалежно від напруги
-      if (balancing && millis() - balanceStart >= BALANCE_TIME) {
+      if (balancing && millis() - balanceStart >= balanceTimeMs) {
         balancing = false;
         charging = false;
         digitalWrite(RELAY_PIN, LOW);
       }
     }
-    else if (sensorOk && voltage_total <= MIN_VOLTAGE) {
+    else if (sensorOk && voltage_total <= minVoltage) {
       // напруга просіла: вмикаємо зарядку незалежно від причини вимкнення
       charging = true;
       digitalWrite(RELAY_PIN, HIGH);
